@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       project_zip:
-        description: "Source ZIP in the repository root (leave blank to auto-detect)"
+        description: "ZIP filename in repository root (blank = auto-detect)"
         required: false
         default: ""
   push:
@@ -17,212 +17,176 @@ permissions:
   contents: read
 
 concurrency:
-  group: sonic32x-build-${{ github.ref }}
+  group: sonic32x-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Extract source and build 32X ROM
+    name: Extract source and build ROM
     runs-on: ubuntu-22.04
-    timeout-minutes: 90
-
+    timeout-minutes: 120
     env:
       MARSDEV: ${{ github.workspace }}/.marsdev
-      MARSDIR: ${{ github.workspace }}/.marsdev
+      MARS_INSTALL_DIR: ${{ github.workspace }}/.marsdev
 
     steps:
-      - name: Check out repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Find and extract project ZIP
-        id: source
+      - name: Extract project ZIP
         shell: bash
         env:
           REQUESTED_ZIP: ${{ inputs.project_zip }}
         run: |
           set -euo pipefail
-
           if [[ -n "${REQUESTED_ZIP}" ]]; then
             ZIP_PATH="${GITHUB_WORKSPACE}/${REQUESTED_ZIP}"
-            if [[ ! -f "${ZIP_PATH}" ]]; then
-              echo "::error::The selected ZIP does not exist: ${REQUESTED_ZIP}"
-              exit 1
-            fi
+            [[ -f "${ZIP_PATH}" ]] || { echo "::error::ZIP not found: ${REQUESTED_ZIP}"; exit 1; }
           else
-            mapfile -t ZIPS < <(find "${GITHUB_WORKSPACE}" -maxdepth 1 -type f -iname '*.zip' -printf '%p\n' | sort)
-            if [[ "${#ZIPS[@]}" -eq 0 ]]; then
-              echo "::error::No source ZIP found in the repository root. Upload the project ZIP to the root, then run this workflow again."
+            mapfile -t ZIPS < <(find . -maxdepth 1 -type f -iname '*.zip' -print | sort)
+            if [[ "${#ZIPS[@]}" -ne 1 ]]; then
+              echo "::error::Expected exactly one ZIP in repository root; found ${#ZIPS[@]}."
+              printf '%s\n' "${ZIPS[@]:-No ZIP found}"
               exit 1
             fi
-            if [[ "${#ZIPS[@]}" -gt 1 ]]; then
-              echo "::error::More than one ZIP was found in the repository root. Set the project_zip workflow input to the intended ZIP filename."
-              printf 'Found: %s\n' "${ZIPS[@]}"
-              exit 1
-            fi
-            ZIP_PATH="${ZIPS[0]}"
+            ZIP_PATH="${GITHUB_WORKSPACE}/${ZIPS[0]#./}"
           fi
 
-          echo "Using source archive: $(basename "${ZIP_PATH}")"
           mkdir -p "${RUNNER_TEMP}/sonic32x-unpacked"
           unzip -q "${ZIP_PATH}" -d "${RUNNER_TEMP}/sonic32x-unpacked"
-
-          # Locate the actual project root, including ZIPs that contain one
-          # enclosing folder. The project root must contain a Makefile.
           mapfile -t MAKEFILES < <(find "${RUNNER_TEMP}/sonic32x-unpacked" -type f -name Makefile -not -path '*/.git/*' | sort)
-          if [[ "${#MAKEFILES[@]}" -eq 0 ]]; then
-            echo "::error::The ZIP was extracted, but no Makefile was found. The archive must contain the game source project."
-            find "${RUNNER_TEMP}/sonic32x-unpacked" -maxdepth 3 -type f | head -80
-            exit 1
-          fi
-          if [[ "${#MAKEFILES[@]}" -gt 1 ]]; then
-            echo "::error::Multiple Makefiles were found; cannot safely guess the project root."
-            printf '%s\n' "${MAKEFILES[@]}"
+          if [[ "${#MAKEFILES[@]}" -ne 1 ]]; then
+            echo "::error::Expected one Makefile in the ZIP; found ${#MAKEFILES[@]}."
+            printf '%s\n' "${MAKEFILES[@]:-No Makefile found}"
             exit 1
           fi
 
           PROJECT_ROOT="$(dirname "${MAKEFILES[0]}")"
-          echo "Project root: ${PROJECT_ROOT}"
-
-          # Keep the checked-out .github workflow; replace the workspace
-          # contents with the source archive contents.
-          rsync -a --delete \
-            --exclude='/.git/' \
-            --exclude='/.github/' \
+          rsync -a --delete --exclude='/.git/' --exclude='/.github/' \
             "${PROJECT_ROOT}/" "${GITHUB_WORKSPACE}/"
-
-          echo "project_root=${GITHUB_WORKSPACE}" >> "${GITHUB_OUTPUT}"
-          test -f "${GITHUB_WORKSPACE}/Makefile"
+          test -f Makefile
+          echo "Extracted project from $(basename "${ZIP_PATH}")"
 
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             build-essential git make cmake ninja-build \
+            texinfo wget curl ca-certificates \
+            flex bison libgmp-dev libmpfr-dev libmpc-dev \
             python3 python3-pip python3-pil \
-            zip unzip rsync wget curl ca-certificates \
-            libpng-dev
+            zip unzip rsync libpng-dev openjdk-17-jdk-headless
 
-      - name: Cache Marsdev toolchain
-        id: marsdev-cache
+      - name: Restore Marsdev cache
         uses: actions/cache@v4
         with:
           path: .marsdev
-          key: marsdev-ubuntu-22.04-sh2-m68k-newlib-v1
+          key: marsdev-${{ runner.os }}-m68k-sh2-newlib-v3
 
-      - name: Build and install Marsdev toolchains
-        if: steps.marsdev-cache.outputs.cache-hit != 'true'
+      - name: Build or repair Marsdev toolchains
         shell: bash
         run: |
           set -euo pipefail
-          git clone --depth 1 --recurse-submodules https://github.com/andwn/marsdev.git "${RUNNER_TEMP}/marsdev-src"
-          make -C "${RUNNER_TEMP}/marsdev-src" m68k-toolchain-newlib sh-toolchain-newlib -j2
-          make -C "${RUNNER_TEMP}/marsdev-src" install PREFIX="${MARSDEV}"
 
-      - name: Verify 32X compilers
-        shell: bash
-        run: |
-          set -euo pipefail
-          M68K_GCC="$(find "${MARSDEV}" -type f -name m68k-elf-gcc -perm -u+x | head -n 1 || true)"
-          SH_GCC="$(find "${MARSDEV}" -type f -name sh-elf-gcc -perm -u+x | head -n 1 || true)"
-          if [[ -z "${M68K_GCC}" || -z "${SH_GCC}" ]]; then
-            echo "::error::Marsdev installation did not provide both m68k-elf-gcc and sh-elf-gcc."
-            find "${MARSDEV}" -maxdepth 4 -type f | head -100
+          M68K_GCC="${MARSDEV}/m68k-elf/bin/m68k-elf-gcc"
+          SH_GCC="${MARSDEV}/sh-elf/bin/sh-elf-gcc"
+
+          # A cache hit is only useful if it contains both actual compilers.
+          if [[ -x "${M68K_GCC}" && -x "${SH_GCC}" ]]; then
+            echo "Both cached compilers are present; skipping toolchain compilation."
+          else
+            echo "Toolchain cache is missing or incomplete. Building Marsdev."
+            rm -rf "${MARSDEV}"
+            mkdir -p "${MARSDEV}"
+
+            git clone --depth 1 --recurse-submodules \
+              https://github.com/andwn/marsdev.git \
+              "${RUNNER_TEMP}/marsdev-src"
+
+            cd "${RUNNER_TEMP}/marsdev-src"
+            git submodule update --init --recursive
+
+            # IMPORTANT: Marsdev uses MARS_INSTALL_DIR for its install path.
+            # Do not use PREFIX here; that does not select Marsdev's prefix.
+            export MARS_INSTALL_DIR="${GITHUB_WORKSPACE}/.marsdev"
+            make m68k-toolchain-newlib sh-toolchain-newlib -j2
+            make install
+          fi
+
+          if [[ ! -x "${M68K_GCC}" || ! -x "${SH_GCC}" ]]; then
+            echo "::error::Marsdev did not install both required compilers."
+            echo "Expected: ${M68K_GCC}"
+            echo "Expected: ${SH_GCC}"
+            find "${MARSDEV}" -maxdepth 5 -type f \( -name '*gcc' -o -name '*ld' \) -print || true
             exit 1
           fi
-          echo "Found 68000 compiler: ${M68K_GCC}"
-          echo "Found SH-2 compiler: ${SH_GCC}"
-          echo "$(dirname "${M68K_GCC}")" >> "${GITHUB_PATH}"
-          echo "$(dirname "${SH_GCC}")" >> "${GITHUB_PATH}"
 
-      - name: Show available Makefile targets
-        run: |
-          echo "Project Makefile:"
-          sed -n '1,240p' Makefile
-          echo
-          echo "Relevant build targets:"
-          make -qp 2>/dev/null | awk -F: '/^[a-zA-Z0-9_.-]+:([^=]|$)/ {print $1}' | sort -u | grep -E '(^|[-_])(test|asset|preview|rom|build)([-_]|$)|^all$' || true
+          echo "${MARSDEV}/m68k-elf/bin" >> "${GITHUB_PATH}"
+          echo "${MARSDEV}/sh-elf/bin" >> "${GITHUB_PATH}"
+          "${M68K_GCC}" --version | head -1
+          "${SH_GCC}" --version | head -1
 
-      - name: Run project tests (when provided)
+      - name: Show project Makefile
+        run: sed -n '1,260p' Makefile
+
+      - name: Run tests if target exists
         shell: bash
         run: |
           set -euo pipefail
-          if make -qp 2>/dev/null | grep -qE '^test:'; then
-            make test
-          else
-            echo "No 'test' target is defined; skipping."
-          fi
+          if make -qp 2>/dev/null | grep -qE '^test:'; then make test; else echo "No test target; skipping."; fi
 
-      - name: Build assets (when provided)
+      - name: Build assets if target exists
         shell: bash
         run: |
           set -euo pipefail
-          if make -qp 2>/dev/null | grep -qE '^assets:'; then
-            make assets
-          else
-            echo "No 'assets' target is defined; skipping."
-          fi
+          if make -qp 2>/dev/null | grep -qE '^assets:'; then make assets; else echo "No assets target; skipping."; fi
 
       - name: Build ROM
         shell: bash
         run: |
           set -euo pipefail
           if make -qp 2>/dev/null | grep -qE '^target-rom:'; then
-            make target-rom MARSDIR="${MARSDIR}" MARSDEV="${MARSDEV}"
+            make target-rom MARSDIR="${MARSDEV}" MARSDEV="${MARSDEV}"
           elif make -qp 2>/dev/null | grep -qE '^rom:'; then
-            make rom MARSDIR="${MARSDIR}" MARSDEV="${MARSDEV}"
+            make rom MARSDIR="${MARSDEV}" MARSDEV="${MARSDEV}"
           elif make -qp 2>/dev/null | grep -qE '^all:'; then
-            make all MARSDIR="${MARSDIR}" MARSDEV="${MARSDEV}"
+            make all MARSDIR="${MARSDEV}" MARSDEV="${MARSDEV}"
           else
-            echo "::error::No supported ROM build target was found. Expected 'target-rom', 'rom', or 'all'. The ZIP's Makefile needs a 32X ROM build target."
+            echo "::error::No target-rom, rom, or all target exists in the project's Makefile."
             exit 1
           fi
 
-      - name: Find and validate ROM output
-        id: rom
+      - name: Stage ROM output
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p build
           mapfile -t ROMS < <(find . -type f -iname '*.bin' \
-            -not -path './.git/*' \
-            -not -path './.marsdev/*' \
-            -not -path './build/*' \
-            -size +32k | sort)
-
+            -not -path './.git/*' -not -path './.marsdev/*' \
+            -not -path './build/*' -size +32k | sort)
           if [[ "${#ROMS[@]}" -eq 0 ]]; then
-            echo "::error::Build finished but no ROM .bin larger than 32 KiB was found."
-            echo "Files produced:"
+            echo "::error::No ROM .bin larger than 32 KiB was produced."
             find . -type f -printf '%p (%s bytes)\n' | sort | tail -100
             exit 1
           fi
-
-          # Prefer a filename that clearly identifies the 32X game.
-          ROM_PATH="${ROMS[0]}"
+          ROM="${ROMS[0]}"
           for candidate in "${ROMS[@]}"; do
-            if [[ "$(basename "${candidate,,}")" == *sonic*32x*.bin || "$(basename "${candidate,,}")" == *ufo*chase*.bin ]]; then
-              ROM_PATH="${candidate}"
-              break
-            fi
+            name="$(basename "${candidate}" | tr '[:upper:]' '[:lower:]')"
+            if [[ "${name}" == *sonic*32x*.bin || "${name}" == *ufo*chase*.bin ]]; then ROM="${candidate}"; break; fi
           done
+          cp "${ROM}" build/sonic32x_ufo_chase.bin
+          ls -lh build/sonic32x_ufo_chase.bin
 
-          cp "${ROM_PATH}" build/sonic32x_ufo_chase.bin
-          SIZE="$(stat -c%s build/sonic32x_ufo_chase.bin)"
-          echo "ROM copied to build/sonic32x_ufo_chase.bin (${SIZE} bytes)"
-          echo "rom_path=build/sonic32x_ufo_chase.bin" >> "${GITHUB_OUTPUT}"
-
-      - name: Upload ROM artifact
+      - name: Upload ROM
         uses: actions/upload-artifact@v4
         with:
           name: sonic32x-ufo-chase-rom
-          path: |
-            build/sonic32x_ufo_chase.bin
-            **/*.lst
-            **/*.map
-          if-no-files-found: warn
+          path: build/sonic32x_ufo_chase.bin
+          if-no-files-found: error
           retention-days: 30
 
-      - name: Upload build diagnostics
-        if: always()
+      - name: Upload diagnostics on failure
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: sonic32x-build-diagnostics
@@ -231,3 +195,4 @@ jobs:
             build/
           if-no-files-found: ignore
           retention-days: 7
+
